@@ -1,77 +1,32 @@
 #ifndef BAVA_H
 #define BAVA_H
 
-#ifdef ESP_PLATFORM
-    #if defined(ARDUINO) && __has_include(<Arduino.h>)
-    #include <Arduino.h>
-    #endif
-    #include "freertos/FreeRTOS.h"
-    #include "freertos/semphr.h"
-    #include "freertos/task.h"
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS) 
-    #include "cmsis_os.h" 
-#elif defined(ARDUINO)
-    #if __has_include(<Arduino.h>)
-    #include <Arduino.h>
-    #endif
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif 
-#elif defined(__ZEPHYR__)
-    #include <zephyr/kernel.h>
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif
-#else
-    #if defined(__cplusplus)
-        #include <atomic>
-        using std::atomic_flag;
-    #else
-        #include <stdatomic.h>
-    #endif
-#endif
-
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 
-// CROSS-PLATFORM INTERRUPT CONTROL MACROS
 #if defined(ESP_PLATFORM)
-    #if defined(ARDUINO)
-        #define BAVA_DISABLE_IRQ() noInterrupts()
-        #define BAVA_ENABLE_IRQ()  interrupts()
-    #else
-        #define BAVA_DISABLE_IRQ() portDISABLE_INTERRUPTS()
-        #define BAVA_ENABLE_IRQ()  portENABLE_INTERRUPTS()
+    #if defined(ARDUINO) && defined(__has_include) && __has_include(<Arduino.h>)
+        #include <Arduino.h>
     #endif
-#elif defined(__arm__) || defined(__ARM_ARCH) || defined(USE_HAL_DRIVER) || defined(osCMSIS) || defined(ARDUINO_ARCH_STM32)
-    #define BAVA_DISABLE_IRQ() __disable_irq()
-    #define BAVA_ENABLE_IRQ()  __enable_irq()
-#elif defined(ARDUINO)
-    #if defined(__AVR__)
-        #define BAVA_DISABLE_IRQ() cli()
-        #define BAVA_ENABLE_IRQ()  sei()
-    #else
-        #define BAVA_DISABLE_IRQ() noInterrupts()
-        #define BAVA_ENABLE_IRQ()  interrupts()
-    #endif
+    #include "freertos/FreeRTOS.h"
+    #include "freertos/semphr.h"
+    typedef uint8_t bava_crit_key_t;
 #elif defined(__ZEPHYR__)
-    extern unsigned int bava_zephyr_irq_key;
-    #define BAVA_DISABLE_IRQ() do { bava_zephyr_irq_key = irq_lock(); } while(0)
-    #define BAVA_ENABLE_IRQ()  do { irq_unlock(bava_zephyr_irq_key); } while(0)
+    #include <zephyr/kernel.h>
+    typedef k_spinlock_key_t bava_crit_key_t;
+#elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
+      defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
+      defined(__ARM_ARCH_8M_MAIN__)
+    typedef uint32_t bava_crit_key_t;
 #elif defined(__AVR__)
     #include <avr/interrupt.h>
-    #define BAVA_DISABLE_IRQ() cli()
-    #define BAVA_ENABLE_IRQ()  sei()
+    typedef uint8_t bava_crit_key_t;
 #else
-    #define BAVA_DISABLE_IRQ() do { } while(0)
-    #define BAVA_ENABLE_IRQ()  do { } while(0)
+    #if defined(ARDUINO) && defined(__has_include) && __has_include(<Arduino.h>)
+        #include <Arduino.h>
+    #endif
+    typedef uint8_t bava_crit_key_t;
 #endif
 
 // CONFIGURATION
@@ -79,8 +34,22 @@
 #define BAVA_MAX_VARIABLES 32  // Maximum number of variables in the BAVA system
 #endif
 
+#if (BAVA_MAX_VARIABLES < 1) || (BAVA_MAX_VARIABLES > 255)
+#error "BAVA_MAX_VARIABLES must be in range 1..255 (fits uint8_t var_count without wraparound)"
+#endif
+
 #ifndef BAVA_MAX_PAYLOAD
 #define BAVA_MAX_PAYLOAD 32 // Maximum payload size for the bava message
+#endif
+
+#if (BAVA_MAX_PAYLOAD < 1) || (BAVA_MAX_PAYLOAD > 255)
+#error "BAVA_MAX_PAYLOAD must be in range 1..255"
+#endif
+
+#if (BAVA_MAX_PAYLOAD < 255)
+#define BAVA_EXCEEDS_MAX_PAYLOAD(len) ((len) > BAVA_MAX_PAYLOAD)
+#else
+#define BAVA_EXCEEDS_MAX_PAYLOAD(len) (false)
 #endif
 
 #ifndef BAVA_RX_TIMEOUT
@@ -91,11 +60,15 @@
 #define BAVA_TX_TIMEOUT 100 // Timeout for waiting for an acknowledgment (in ms)
 #endif
 
+#ifndef BAVA_TX_LOCK_TIMEOUT_MS
+#define BAVA_TX_LOCK_TIMEOUT_MS 50U // Bounded wait timeout for RTOS TX mutex acquisition (in ms)
+#endif
+
 // BAVA COMMANDS
-#define BAVA_READ 0x01 // Command to read remote variable 
-#define BAVA_READ_RESP 0x81
-#define BAVA_WRITE 0x02 // Command to write/update the remote variable
-#define BAVA_WRITE_ACK 0x82 // Acknowledgement to the update
+#define BAVA_READ 0x01       // Command to read remote variable 
+#define BAVA_READ_RESP 0x81  // Response with data for the read command
+#define BAVA_WRITE 0x02      // Command to write/update the remote variable
+#define BAVA_WRITE_ACK 0x82  // Response for  the write command
 
 #ifdef __cplusplus
 extern "C" {
@@ -109,6 +82,7 @@ typedef enum
     BAVA_STATUS_ERR_SIZE                   = 0x02,
     BAVA_STATUS_ERR_NOT_FOUND              = 0x03,
     BAVA_STATUS_ERR_BUSY                   = 0x04,
+    BAVA_STATUS_ERR_NO_CALLBACK            = 0x05,
     BAVA_STATUS_ERR_TIMEOUT                = 0x11,
     BAVA_STATUS_ERR_INVALID_PAYLOAD_LENGTH = 0x12
 } bava_status_t;
@@ -119,6 +93,7 @@ typedef enum
 // PERMISSION FLAGS
 #define BAVA_PERM_READ_ONLY   0x01U
 #define BAVA_PERM_READ_WRITE  0x02U
+#define BAVA_PERM_MASK        0x0FU
 
 // Type metadata flags for multi-byte endianness conversion (bits 4..7)
 #define BAVA_TYPE_RAW         0x00U
@@ -131,7 +106,6 @@ typedef void (*bava_error_cb_t)(uint8_t id, bava_status_t error);
 
 // BAVA TX CALLBACK user registers function to transmit framed bytes over any transport (UART, SPI, Wi-Fi, BLE, etc.)
 typedef void (*bava_tx_cb_t)(const uint8_t* data, uint16_t size);
-typedef void (*bava_lock_cb_t)(void);
 
 // BAVA VARIABLE STORAGE STRUCTURE
 typedef struct 
@@ -143,10 +117,8 @@ typedef struct
     volatile bool updated;
 } bava_dict_entry_t;
 
-typedef bava_dict_entry_t bava_var_t;
-
 // BAVA MESSAGE STRUCTURE
-#define BAVA_RAW_FRAME_MAX_SIZE   (BAVA_MAX_PAYLOAD + 7U)
+#define BAVA_RAW_FRAME_MAX_SIZE   (BAVA_MAX_PAYLOAD + 5U)
 #define BAVA_COBS_FRAME_MAX_SIZE  (BAVA_RAW_FRAME_MAX_SIZE + (BAVA_RAW_FRAME_MAX_SIZE / 254U) + 2U)
 
 typedef enum
@@ -162,6 +134,21 @@ typedef enum
     BAVA_STATE_VERIFY_DELIMITER
 } bava_rx_state_t;
 
+// Per-gate diagnostic counters exposed via bava_get_stats()
+typedef struct
+{
+    uint32_t gate1_frame_bound;   // Premature delimiter or overlong frame
+    uint32_t gate2_cobs;          // Reserved / COBS structural violation
+    uint32_t gate3_header;        // Invalid CMD or LEN > BAVA_MAX_PAYLOAD
+    uint32_t gate4_crc;           // CRC-16/CCITT-FALSE mismatch
+    uint32_t gate5_not_found;     // Unregistered variable ID
+    uint32_t gate5_size;          // Payload size mismatch
+    uint32_t gate5_ro;            // Write to BAVA_PERM_READ_ONLY variable
+    uint32_t rx_committed_ok;     // WRITE frames committed to application RAM
+    uint32_t rx_timeouts;         // RX inactivity timeouts
+    uint32_t ack_ok_received;     // Outbound requests acknowledged with BAVA_STATUS_OK
+} bava_gate_stats_t;
+
 // BAVA Handle structure
 typedef struct 
 {
@@ -175,6 +162,7 @@ typedef struct
     uint8_t rx_len;
     uint8_t rx_idx;                 // Tracks bytes read into the payload buffer
     uint8_t cobs_distance;
+    bool is_cobs_distance_255;
     uint8_t rx_payload[BAVA_MAX_PAYLOAD];
 
     volatile uint8_t waiting_ack_id;       // The outbound request ID waiting for an ACK
@@ -196,24 +184,22 @@ typedef struct
     volatile uint32_t tx_timestamp;     // Records the exact time a packet was fired
     volatile uint32_t start_time;       // Records start time for RX frame timeout
 
-    // Error Handling
+    // Error Handling & Per-Gate Diagnostics
     bava_error_cb_t error_callback;
     uint16_t incoming_crc;
     uint16_t current_crc;
+    bava_gate_stats_t stats;
     
 
 #ifdef ESP_PLATFORM
     SemaphoreHandle_t tx_mutex;        // For bava_send_write
     StaticSemaphore_t tx_mutex_buffer; // Static storage for zero-heap FreeRTOS mutex
-#elif defined(USE_HAL_DRIVER) && defined(osCMSIS)
-    osMutexId_t tx_mutex;       // STM32 CMSIS-RTOS Mutex
+    portMUX_TYPE rx_mux;
 #elif defined(__ZEPHYR__)
     struct k_mutex tx_mutex;    // Zephyr RTOS Mutex
-#elif defined(ARDUINO)
-    atomic_flag tx_lock;        // Atomic lock for Arduino targets
-    void (*yield_callback)(void);
+    struct k_spinlock rx_lock;
 #else
-    atomic_flag tx_lock;
+    volatile bool tx_lock;
     // Allows bare-metal devs to pass a custom delay or watchdog reset
     void (*yield_callback)(void);
     void (*enter_critical)(void); // Manual fallback for bare metal
@@ -222,8 +208,89 @@ typedef struct
 
 } bava_handle_t;
 
+#ifndef BAVA_CRITICAL_ENTER
+static inline bava_crit_key_t bava_crit_enter_default(bava_handle_t *h)
+{
+    #if defined(ESP_PLATFORM)
+        if (h == NULL) {
+            return 0U;
+        }
+        portENTER_CRITICAL_SAFE(&h->rx_mux);
+        return 0U;
+    #elif defined(__ZEPHYR__)
+        if (h == NULL) {
+            bava_crit_key_t empty_key = {0};
+            return empty_key;
+        }
+        return k_spin_lock(&h->rx_lock);
+    #elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
+        defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
+        defined(__ARM_ARCH_8M_MAIN__)
+        (void)h;
+        uint32_t primask;
+        __asm__ volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) :: "memory");
+        return primask;
+    #elif defined(__AVR__)
+        (void)h;
+        uint8_t sreg = SREG;
+        cli();
+        return sreg;
+    #elif defined(ARDUINO)
+        (void)h;
+        noInterrupts();
+        return 0U;
+    #else
+        if (h != NULL && h->enter_critical != NULL) {
+            h->enter_critical();
+        }
+        return 0U;
+    #endif
+}
+
+static inline void bava_crit_exit_default(bava_handle_t *h, bava_crit_key_t key)
+{
+    #if defined(ESP_PLATFORM)
+        (void)key;
+        if (h != NULL) {
+            portEXIT_CRITICAL_SAFE(&h->rx_mux);
+        }
+    #elif defined(__ZEPHYR__)
+        if (h != NULL) {
+            k_spin_unlock(&h->rx_lock, key);
+        }
+    #elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
+        defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
+        defined(__ARM_ARCH_8M_MAIN__)
+        (void)h;
+        __asm__ volatile ("msr primask, %0" :: "r" (key) : "memory");
+    #elif defined(__AVR__)
+        (void)h;
+        SREG = key;
+    #elif defined(ARDUINO)
+        (void)h;
+        (void)key;
+        interrupts();
+    #else
+        (void)key;
+        if (h != NULL && h->exit_critical != NULL) {
+            h->exit_critical();
+        }
+    #endif
+}
+
+#define BAVA_CRITICAL_ENTER(h)      bava_crit_enter_default((h))
+#define BAVA_CRITICAL_EXIT(h, key)  bava_crit_exit_default((h), (key))
+#elif !defined(BAVA_CRITICAL_EXIT)
+#error "BAVA_CRITICAL_EXIT must be defined when overriding BAVA_CRITICAL_ENTER"
+#endif
+
 // PORTABLE ENDIANNESS HELPERS (Directive 6: No POSIX socket dependence)
-#if (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) || \
+#if defined(BAVA_BIG_ENDIAN) && defined(BAVA_LITTLE_ENDIAN)
+#error "Define only one of BAVA_BIG_ENDIAN or BAVA_LITTLE_ENDIAN"
+#endif
+
+#if defined(BAVA_BIG_ENDIAN) || \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) || \
     defined(__BIG_ENDIAN__) || defined(_BIG_ENDIAN)
 static inline uint16_t bava_htons(uint16_t val) {
     return val;
@@ -232,7 +299,9 @@ static inline uint16_t bava_htons(uint16_t val) {
 static inline uint32_t bava_htonl(uint32_t val) {
     return val;
 }
-#else
+#elif defined(BAVA_LITTLE_ENDIAN) || \
+      (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) || \
+      defined(__LITTLE_ENDIAN__) || defined(_LITTLE_ENDIAN)
 static inline uint16_t bava_htons(uint16_t val) {
     return (uint16_t)(((uint16_t)(val << 8U)) | ((uint16_t)(val >> 8U)));
 }
@@ -243,6 +312,8 @@ static inline uint32_t bava_htonl(uint32_t val) {
                       (((uint32_t)val >>  8U) & 0x0000FF00UL) |
                       (((uint32_t)val >> 24U) & 0x000000FFUL));
 }
+#else
+#error "Unable to detect target endianness; define BAVA_LITTLE_ENDIAN or BAVA_BIG_ENDIAN"
 #endif
 
 #define bava_ntohs(x) bava_htons(x)
@@ -263,16 +334,8 @@ bava_status_t bava_send_raw_write(bava_handle_t* bava_handle, uint8_t id, const 
 bava_status_t bava_send_read(bava_handle_t* bava_handle, uint8_t id);
 bool bava_var_updated(bava_handle_t* bava_handle, uint8_t id);
 void bava_var_clear_update_status(bava_handle_t* bava_handle, uint8_t id);
-
-// Checksum functions
-uint16_t bava_crc_update(uint16_t crc, uint8_t data);
-
-// Internal variable update
-bava_status_t bava_internal_update(bava_handle_t* bava_handle, uint8_t id, const uint8_t* payload, uint8_t size);
-
-// Command / ACK responses
-void bava_cmd_write_ack(bava_handle_t* bava_handle, uint8_t id, bava_status_t status);
-void bava_cmd_read_request(bava_handle_t* bava_handle, uint8_t id);
+void bava_get_stats(const bava_handle_t* bava_handle, bava_gate_stats_t* out_stats);
+void bava_reset_stats(bava_handle_t* bava_handle);
 
 #ifdef __cplusplus
 }
